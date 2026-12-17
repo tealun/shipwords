@@ -26,8 +26,8 @@ type Gsi = {
   cancel(): void;
 };
 
-// The Google script initializes once per site: the One Tap prompt on load and the dialog button share one callback,
-// otherwise a later initialize wipes the earlier rendered button. The idToken goes to better-auth's one-tap callback to create the session.
+// The Google script is initialized once per page: the One Tap prompt on load and the button in the dialog share one callback,
+// otherwise a later initialize wipes the button rendered earlier. The idToken goes to better-auth's one-tap callback to create the session.
 let gsiReady: Promise<Gsi> | null = null;
 let afterGoogle: (ok: boolean) => void = () => undefined;
 
@@ -57,7 +57,7 @@ function googleIdentity(clientId: string): Promise<Gsi> {
   return gsiReady;
 }
 
-/** Shows Google One Tap to signed-out visitors; on success it only refreshes the session, no navigation. */
+/** Shows Google One Tap to signed-out visitors on arrival; a successful sign-in only refreshes the session, no navigation. */
 export function promptGoogleOneTap(clientId: string) {
   void googleIdentity(clientId)
     .then((gsi) => gsi.prompt())

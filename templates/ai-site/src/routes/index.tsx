@@ -1,10 +1,10 @@
+import { track } from '@shipwords/core/react/track';
 import { pageHead } from '@shipwords/core/seo';
 import { creditsFor, sanitizeParameters } from '@shipwords/jobs/models';
-import { type PublicJob, uploadReference, useGeneration } from '@shipwords/jobs/react';
+import { type PublicJob, UPLOAD_ACCEPT, uploadReference, useGeneration } from '@shipwords/jobs/react';
 import { createFileRoute, getRouteApi } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { authClient } from '~/lib/auth';
-import { track } from '~/lib/track';
 import { m } from '~/paraglide/messages.js';
 import { Plans, PricingLink } from '~/site/pricing';
 import { openSignIn } from '~/site/sign-in';
@@ -191,7 +191,7 @@ function ToolPage() {
                 {m.home_tool_references({ count: references.length, max: model.maxReferences })}
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  accept={UPLOAD_ACCEPT}
                   multiple
                   disabled={references.length >= model.maxReferences}
                   onChange={(e) => void onUpload(e.target.files)}
@@ -336,7 +336,8 @@ function JobCard({ job, email, onCancel }: { job: PublicJob; email?: string; onC
       {job.status === 'failed' && <p className="error">{m.home_job_failed()}</p>}
       {job.status === 'canceled' && <p className="muted">{m.home_job_canceled()}</p>}
       <p className="job-prompt">{job.prompt}</p>
-      {active && (
+      {/* Only before the upstream has it: a running render bills anyway, so the engine refuses to cancel and refund it. */}
+      {job.status === 'queued' && (
         <button type="button" onClick={onCancel}>
           {m.home_job_cancel()}
         </button>

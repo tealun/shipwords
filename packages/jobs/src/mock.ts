@@ -1,3 +1,4 @@
+import type { ObjectStore } from './store';
 // Local mock: no upstream calls, no compose container, only fake outputs; for testing site flows (upload, charge, polling, storage, output, refund).
 // Only enabled when UPSTREAM_MOCK is set and either APP_URL points to localhost or every payment credential is in test mode
 // (a public demo), so a deploy that can take real money never serves fake outputs.
@@ -51,8 +52,9 @@ const PREFIX = 'mock_';
 
 /**
  * Fake upstream: image tasks return the first reference image (a prep segment gets the user's original photo), video tasks return the segment's reference video.
- * A text-only task has nothing to echo back, so it returns fallbackUrl (the site's public/mock-output.png, see createAdapters).
- * Output only "arrives" a few seconds after submit, so the page can show the in-progress state.
+ * A text-only task has nothing to echo back, so it returns a file from siteUrl: public/mock-output.png for images, public/mock-output.mp3
+ * for music (see createAdapters). Output only "arrives" a few seconds after submit, so the page can show the in-progress state;
+ * music takes the video delay.
  */
 export class MockAdapter implements UpstreamAdapter {
   readonly name = 'mock';
@@ -60,13 +62,22 @@ export class MockAdapter implements UpstreamAdapter {
   constructor(
     private readonly mode: MockMode,
     private readonly delayMs = { image: 3_000, video: 10_000 },
-    private readonly fallbackUrl = '',
+    private readonly siteUrl = '',
   ) {}
 
   async submit(input: SubmitInput) {
+    if (input.kind === 'music') {
+      const job: MockJob = {
+        url: this.siteUrl && `${this.siteUrl}/mock-output.mp3`,
+        mediaType: 'audio/mpeg',
+        readyAt: Date.now() + this.delayMs.video,
+      };
+      return { upstreamJobId: PREFIX + btoa(JSON.stringify(job)) };
+    }
     const role = input.kind === 'video' ? 'reference_video' : 'reference_image';
+    const fallback = this.siteUrl && `${this.siteUrl}/mock-output.png`;
     const url =
-      input.references.find((ref) => ref.role === role)?.url ?? input.references[0]?.url ?? this.fallbackUrl;
+      input.references.find((ref) => ref.role === role)?.url ?? input.references[0]?.url ?? fallback;
     const job: MockJob = {
       url,
       mediaType: input.kind === 'video' ? 'video/mp4' : mediaTypeOf(url),
@@ -97,13 +108,16 @@ function mediaTypeOf(url: string): string {
  * Fake compose: no stitching, the output is just the first rendered segment (or the first base clip if none rendered); swap checks always pass.
  * With fixed (R2 keys, set by UPSTREAM_MOCK_RESULT on a public demo) every job returns the same finished video instead.
  */
-export function mockComposer(bucket: R2Bucket, fixed?: { song: string; silent: string }): Composer {
+export function mockComposer(bucket: ObjectStore, fixed?: { song: string; silent: string }): Composer {
   async function read(key: string) {
     const object = await bucket.get(key);
     if (!object) throw new Error(`mock result missing: ${key}`);
     return object.arrayBuffer();
   }
   return {
+    async splitSheet(input) {
+      return Array.from({ length: 4 }, () => input.image.slice(0));
+    },
     async compose(input) {
       if (fixed) return { song: await read(fixed.song), silent: await read(fixed.silent) };
       const first = input.segments.find((segment) => segment.key.startsWith('jobs/')) ?? input.segments[0];
@@ -114,6 +128,17 @@ export function mockComposer(bucket: R2Bucket, fixed?: { song: string; silent: s
     },
     async faces(input) {
       return input.points.map(() => 0);
+    },
+    async likeness(input) {
+      return input.people.map(() => null);
+    },
+    // Never reached while faces always passes; kept as plain copies so the interface is complete.
+    async extract(input) {
+      return read(input.key);
+    },
+    async patch(input) {
+      const bytes = await read(input.key);
+      return { song: bytes, silent: bytes.slice(0) };
     },
   };
 }

@@ -9,7 +9,7 @@ import { openSignIn } from '~/site/sign-in';
 import site from '../../site.config';
 
 // Pricing has no page of its own: the home page #pricing section checks out directly, other entry points (nav, low credits, account, guides) open a dialog,
-// so the visitor stays on the page with the stage photos intact. Each video is 10 credits; unit prices derive from credits, so change prices only in site.config.ts.
+// so the visitor stays on the page, stage photos intact. Unit prices derive from credits at 10 per video; change prices only in site.config.ts.
 
 const CREDITS_PER_VIDEO = 10;
 const OPEN_EVENT = 'tinydesk:pricing';

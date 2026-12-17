@@ -1,4 +1,11 @@
-import { type PublicJob, uploadReference, type useGeneration } from '@shipwords/jobs/react';
+import { ApiError } from '@shipwords/core/react/account';
+import {
+  acceptsUpload,
+  type PublicJob,
+  UPLOAD_ACCEPT,
+  uploadReference,
+  type useGeneration,
+} from '@shipwords/jobs/react';
 import { getRouteApi } from '@tanstack/react-router';
 import {
   type DragEvent,
@@ -14,26 +21,26 @@ import { identify, track } from '~/lib/track';
 import { m } from '~/paraglide/messages.js';
 import { openAccount } from '~/site/account';
 import { PhoneHandoff } from '~/site/phone-upload';
-import { photoTooSmall } from '~/site/photo-check';
-import { formatPrice, PricingLink } from '~/site/pricing';
+import { formatPrice, openPricing, PricingLink } from '~/site/pricing';
 import { openSignIn } from '~/site/sign-in';
 import site from '../../site.config';
 import models from '../../site.models';
 
 // The generator on the home page: a stage image with a round face slot on each of the 5 musicians. Click one to upload a photo.
-// The 5 slots start with 5 dogs (the same cast as the hero dog version; every competitor's sample is people, so dogs set us apart): click a dog to swap in your photo,
-// × on your photo puts the dog back, × on a dog keeps the original coach. At least 1 photo of your own; same price for 1–5 people. Sign in (Google One Tap), then buy credits; no free trial. Design: DESIGN.md "Upload area".
+// The 5 slots start with 5 dogs (the same cast as the hero dog version; every competitor's sample is people, so dogs set us apart, decided 2026-10-28): click a dog to swap in your photo,
+// × on your photo puts the dog back, × on a dog keeps the original coach. At least 1 photo of your own; same price for 1–5 people.
+// Sign in (Google One Tap), then buy credits; no free trial. Design: DESIGN.md "Upload stage".
 
 const MODEL = models[0];
-const SLOTS = MODEL.effect?.slots ?? [];
+const SLOTS = MODEL.effect.slots;
 const PRODUCT = site.products.find((p) => p.kind === 'credits' && p.credits === MODEL.credits);
 const PRICE = PRODUCT ? formatPrice(PRODUCT) : '';
 
 /**
  * The stage image public/media/stage.jpg is three frames of the viral clip (left: band at 16.8 s, top right: lead at 9.8 s, bottom right: sax at 14.9 s), 1020×960.
  * stage-ours.jpg is the hero output at the same moments (the output starts at 1.375 s of the original, so each minus 1.375) with the same scale and crop; the slot coordinates fit both images.
- * x and y are each face center as a percent of stage width and height; size is the slot diameter as a percent of stage width. Remeasure if the image changes.
  * stage-dogs.jpg is the dog output cut the same way, except the band frame is at 15.1 s (at 15.425 s the golden retriever raises what looks like a human hand); faces sit in the same places.
+ * x and y are each face center as a percent of stage width and height; size is the slot diameter as a percent of stage width. Remeasure if the image changes.
  * edge: the face touches the stage's left edge, so the name label is left-aligned and not clipped on narrow screens.
  */
 const SEATS: Record<
@@ -60,10 +67,9 @@ const PRESETS = [
   { id: 'back', label: m.common_preset_back, slots: ['backLeft', 'backRight'] },
 ];
 
-// The default dogs (public/media/dogs/, the 5 from the hero dog version). The stage shows 192px face crops (*-face.jpg), about 40 KB per home page load;
-// the order swaps in the same-named half-body photo (768×1024, the model needs the clothes too).
-// The server only accepts /files/uploads/ paths from the upload API, and uploads are cleaned up after 2 days, so fixed files cannot be placed there;
-// the browser uploads the slots that are still dogs at order time.
+// The default dogs (public/media/dogs/, the 5 from the hero dog version). The stage shows 192px face crops (*-face.jpg), about 40 KB
+// per home page load; the order swaps in the same-named half-body photo (768×1024, the model needs the clothes too). The server only
+// accepts /files/uploads/ paths from the upload API, and uploads are cleaned up after 2 days, so the browser uploads the slots still dogs at order time.
 const DOGS: Record<string, string> = {
   lead: '/media/dogs/lead-face.jpg',
   sax: '/media/dogs/sax-face.jpg',
@@ -82,12 +88,13 @@ const FILL_ORDER = ['lead', 'sax', 'keys', 'backLeft', 'backRight'];
 // Drag to move: it is a drag only after the pointer moves DRAG_START px, otherwise a click to pick a photo; it drops on a slot only within DROP_REACH radii of its center.
 const DRAG_START = 6;
 const DROP_REACH = 1.6;
-const ACCEPT = ['image/png', 'image/jpeg', 'image/webp'];
 
 const root = getRouteApi('__root__');
 
 // Stage photos and the consent are kept in sessionStorage, so the stage survives leaving for checkout or a reload.
 const PHOTOS_KEY = 'tinydesk:photos';
+// Photos the user marked as pets (by photo path, so they follow drag moves); the dogs on the stage are pets already and are not stored.
+const PETS_KEY = 'tinydesk:pets';
 const CONSENT_KEY = 'tinydesk:consent';
 
 function store(key: string, value: unknown) {
@@ -148,9 +155,13 @@ export function TinyDeskTool({
   // Slot under the pointer while a file is dragged in from the desktop: dropping uploads the photo here.
   const [fileTarget, setFileTarget] = useState<string | null>(null);
 
+  // Your own photos count as people by default; the paw at the face's top left marks one as a pet, and the server then gives fur and paws only to pets (no more furry human hands).
+  const [pets, setPets] = useState<string[]>([]);
+
   useEffect(() => {
     const saved = load<Record<string, string>>(PHOTOS_KEY);
     if (saved) setPhotos(saved);
+    setPets(load<string[]>(PETS_KEY) ?? []);
     if (load<boolean>(CONSENT_KEY)) setConsent(true);
     // Back from checkout (RESUME_PATH in pricing.tsx): show a notice, then drop resume from the URL so a reload does not repeat it.
     const url = new URL(window.location.href);
@@ -182,9 +193,20 @@ export function TinyDeskTool({
     }
   }, [jobs]);
 
+  // Out of credits opens the pricing dialog right away: with only a line of text, some people clicked generate seven or eight times before buying.
   useEffect(() => {
-    if (error) track('generate_failed', { code: error.code ?? 'unknown' });
+    if (!error) return;
+    track('generate_failed', { code: error.code ?? 'unknown' });
+    if (error.code === 'insufficient_credits') openPricing('insufficient_credits');
   }, [error]);
+
+  function togglePet(photo: string) {
+    setPets((current) => {
+      const next = current.includes(photo) ? current.filter((p) => p !== photo) : [...current, photo];
+      store(PETS_KEY, next);
+      return next;
+    });
+  }
 
   function changePhotos(update: (current: Record<string, string>) => Record<string, string>) {
     setPhotos((current) => {
@@ -200,15 +222,12 @@ export function TinyDeskTool({
 
   const filled = SLOTS.filter((slot) => photos[slot.id]).map((slot) => slot.id);
   const own = filled.filter((id) => !isOpen(photos[id]));
+  const dogsLeft = filled.filter((id) => isDog(photos[id])).length;
+  const coachesLeft = SLOTS.length - filled.length;
 
   async function onPick(slotId: string, file: File | undefined, via: 'picker' | 'drop') {
     if (!file) return;
     setUploadError(null);
-    if (await photoTooSmall(file)) {
-      track('photo_too_small', { via });
-      setUploadError(m.common_tool_photo_small());
-      return;
-    }
     setUploading(slotId);
     try {
       const path = await uploadReference(file);
@@ -216,8 +235,16 @@ export function TinyDeskTool({
       setHighlight((current) => current.filter((id) => id !== slotId));
       track('photo_added', { slot: slotId, via });
     } catch (e) {
-      track('photo_upload_failed', { via });
-      setUploadError(e instanceof Error ? e.message : m.common_tool_upload_failed());
+      const code = e instanceof ApiError ? e.code : undefined;
+      const tooSmall = code === 'image_too_small';
+      track(tooSmall ? 'photo_too_small' : 'photo_upload_failed', { via, code: code ?? 'network' });
+      setUploadError(
+        tooSmall
+          ? m.common_tool_photo_too_small()
+          : code === 'unsupported_type' || code === 'too_large' || code === 'invalid_image'
+            ? m.common_tool_file_type()
+            : m.common_tool_upload_failed(),
+      );
     } finally {
       setUploading(null);
     }
@@ -323,7 +350,7 @@ export function TinyDeskTool({
     setFileTarget(null);
     const target = fileSeat(event);
     if (!target || uploading) return;
-    const file = [...event.dataTransfer.files].find((f) => ACCEPT.includes(f.type));
+    const file = [...event.dataTransfer.files].find(acceptsUpload);
     if (file) void onPick(target, file, 'drop');
     else setUploadError(m.common_tool_file_type());
   }
@@ -359,9 +386,18 @@ export function TinyDeskTool({
   async function start() {
     setUploadError(null);
     setPreparing(true);
-    const slots = await uploadDogs(photosRef.current);
+    const current = photosRef.current;
+    const uploaded = await uploadDogs(current);
     setPreparing(false);
-    if (!slots) return;
+    if (!uploaded) return;
+    // Dogs and photos marked as pets are sent with kind: 'pet'; the rest are treated as people.
+    const slots = Object.fromEntries(
+      Object.entries(uploaded).map(([id, path]) => {
+        const photo = current[id];
+        const pet = isDog(photo) || (photo !== undefined && pets.includes(photo));
+        return [id, pet ? { photo: path, kind: 'pet' as const } : path];
+      }),
+    );
     const job = await generate({ modelId: MODEL.id, slots });
     if (!job) return;
     track('generate_started', { faces: own.length, dogs: filled.length - own.length, another: rendering });
@@ -476,13 +512,25 @@ export function TinyDeskTool({
                     else inputs.current.delete(slot.id);
                   }}
                   type="file"
-                  accept={ACCEPT.join(',')}
+                  accept={UPLOAD_ACCEPT}
                   className="sr-only"
                   disabled={uploading !== null}
                   onChange={(e) => void onPick(slot.id, e.target.files?.[0], 'picker')}
                 />
               </label>
               <span className="member-name">{seat.short()}</span>
+              {photo && !isDog(photo) && (
+                <button
+                  type="button"
+                  className={pets.includes(photo) ? 'face-kind face-kind-on' : 'face-kind'}
+                  aria-pressed={pets.includes(photo)}
+                  aria-label={m.common_tool_pet({ member: member.toLowerCase() })}
+                  title={m.common_tool_pet({ member: member.toLowerCase() })}
+                  onClick={() => togglePet(photo)}
+                >
+                  🐾
+                </button>
+              )}
               {photo && (
                 <button
                   type="button"
@@ -526,6 +574,14 @@ export function TinyDeskTool({
         {m.common_tool_consent()}
       </label>
 
+      {/* With only some seats swapped, say the remaining dogs stay in the video: a complaint came from an order that swapped only the lead and expected the other seats not to count. */}
+      {own.length > 0 && dogsLeft > 0 && (
+        <p className="notice">{m.common_tool_dogs_left({ count: dogsLeft, total: SLOTS.length })}</p>
+      )}
+      {/* A cleared spot keeps the original coach: say so before paying (an order with 3 of 5 photos got the coaches singing backup). */}
+      {own.length > 0 && coachesLeft > 0 && (
+        <p className="notice">{m.common_tool_coaches_left({ count: coachesLeft, total: SLOTS.length })}</p>
+      )}
       <div className="hero-actions">
         <button type="submit" className="primary" disabled={submitting || preparing}>
           {submitting || preparing ? (

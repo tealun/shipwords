@@ -1,13 +1,11 @@
-import { env } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { isDisposableEmail } from '../src/auth/disposable';
-import { createDb } from '../src/db/client';
 import { ipBucket, safeRelativePath } from '../src/http';
 import { consumeQuota, releaseQuota } from '../src/quota/counters';
 import { authorizeGuest, readGuestId } from '../src/quota/guest';
 import { verifyRecaptcha } from '../src/quota/recaptcha';
+import { db } from './db';
 
-const db = createDb(env.DB);
 const recaptcha = { siteKey: 'site', projectId: 'proj', apiKey: 'key' };
 const quota = { dailyPerDevice: 2, dailyPerIp: 3, dailySiteBudget: 100, minRecaptchaScore: 0.5 };
 
@@ -36,6 +34,15 @@ describe('quota counters', () => {
     const rule = { key: `c:${crypto.randomUUID()}`, window: 'w', limit: 3 };
     const results = await Promise.all(Array.from({ length: 8 }, () => consumeQuota(db, [rule])));
     expect(results.filter(Boolean)).toHaveLength(3);
+  });
+
+  it('rolls back earlier counts when a later write throws', async () => {
+    const a = { key: `t:${crypto.randomUUID()}`, window: 'w', limit: 1 };
+    // A null key violates NOT NULL, so the second write throws after the first one counted.
+    const broken = { key: null as unknown as string, window: 'w', limit: 1 };
+    await expect(consumeQuota(db, [a, broken])).rejects.toThrow();
+    // a was rolled back, so its only slot is still free.
+    expect(await consumeQuota(db, [a])).toBe(true);
   });
 
   it('rejects immediately when the limit is 0', async () => {

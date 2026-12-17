@@ -3,10 +3,13 @@
 
 export interface SubmitInput {
   upstreamModel: string;
-  kind: 'image' | 'video';
+  kind: 'image' | 'video' | 'music';
+  /** For music: the style prompt. */
   prompt: string;
-  /** Reference images: public HTTPS URLs. */
-  references: { url: string; role: string }[];
+  /** Music only: song lyrics; absent when the model writes them or makes an instrumental. */
+  lyrics?: string;
+  /** Reference images: public HTTPS URLs; subject groups several photos of one person for upstreams that take them (Kling subjects). */
+  references: { url: string; role: string; subject?: string }[];
   parameters: Record<string, unknown>;
   /** Cost cap per task (USD string); unlimited if unset. */
   maxCost?: string;
@@ -43,6 +46,8 @@ export class UpstreamError extends Error {
 
 export interface UpstreamAdapter {
   readonly name: string;
+  /** Local structural validation only; must not submit or charge. */
+  validate?(input: SubmitInput): void;
   /** Repeated submits with the same idempotencyKey must return the same upstream task. */
   submit(input: SubmitInput, idempotencyKey: string): Promise<{ upstreamJobId: string }>;
   /** Long poll: waits up to waitSeconds, returns immediately on a state change or completion. */

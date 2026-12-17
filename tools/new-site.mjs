@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 // Usage: pnpm new-site <dir> [--domain example.com] [--name "Site Name"] [--template ai-site]
-// Copies a new site from a template (including project*.inlang and messages/): renames the Worker, D1, R2 and Workflow,
+// Copies a new site from a template (including project*.inlang and messages/): names the compose project and image paths,
 // sets the site config and the support/sender email domains, and writes README.md and DESIGN.md. Policy text stays as
 // TODO placeholders, and check-site blocks until it is written. Touches neither Cloudflare nor Stripe; the commands to
 // create resources are printed for a human to run.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, TOOLS_ROOT } from './lib.mjs';
+import { sitePort } from './dev-port.mjs';
+import { ROOT, siteDirs, TOOLS_ROOT } from './lib.mjs';
 
 const SKIP = new Set([
   'node_modules',
   'dist',
   '.wrangler',
+  '.output',
   '.tanstack',
   '.preview',
   'paraglide',
   '.dev.vars',
+  '.env',
+  '.data',
   'worker-configuration.d.ts',
 ]);
 const SKIP_FILE = /routeTree\.gen\.ts$/;
@@ -28,6 +32,14 @@ export function parseArgs(argv) {
     if (key && key in options) options[key] = rest[i + 1] ?? null;
   }
   return options;
+}
+
+/** Sites get dev ports 10 apart, starting at 5110 (templates and examples sit below). */
+export function nextDevPort(root) {
+  const ports = siteDirs(root)
+    .filter((site) => site.group === 'sites')
+    .map((site) => sitePort(site.dir));
+  return ports.length ? Math.max(...ports) + 10 : 5110;
 }
 
 export function validateSlug(slug) {
@@ -62,7 +74,10 @@ export function createSite(root, options) {
   const source = path.join(templatesRoot, 'templates', template);
   const target = path.join(root, 'sites', slug);
   if (!fs.existsSync(source)) throw new Error(`Template not found: templates/${template}`);
+  // check-site treats the template's name in compose.yaml as a leftover, so a site can't share it.
+  if (slug === template) throw new Error(`${slug} is the template's name; pick another dir name`);
   if (fs.existsSync(target)) throw new Error(`Site already exists: sites/${slug}`);
+  const devPort = nextDevPort(root);
   copyDir(source, target);
 
   // Sites reference shipwords' tools and package schemas by relative path; repoint them when shipwords is vendored elsewhere.
@@ -74,15 +89,24 @@ export function createSite(root, options) {
   edit(path.join(target, 'package.json'), (text) =>
     text
       .replace(/"name": "[^"]+"/, `"name": "@shipwords/site-${slug}"`)
+      .replace(/"devPort": \d+/, `"devPort": ${devPort}`)
       .replaceAll('../../tools/', `${toolsDir}/`),
   );
-  edit(path.join(target, 'wrangler.jsonc'), (text) =>
+  // Docker: the image builds from the workspace root, so the paths in compose.yaml and the Dockerfile name this site; the compose
+  // service is built from wherever shipwords' packages live.
+  const sitePath = `sites/${slug}`;
+  const workspaceRoot = path.relative(target, root).replaceAll(path.sep, '/');
+  edit(path.join(target, 'compose.yaml'), (text) =>
     text
-      .replaceAll('ai-site-template', slug)
-      .replace(/"database_id": "[^"]+"/, '"database_id": "<set after wrangler d1 create>"')
-      .replace('noreply@example.com', `noreply@${domain}`)
-      .replace(/\s*\/\/ new-site replaces[^\n]*\n/, '\n'),
+      .replace(/^name: ai-site$/m, `name: "${slug}"`)
+      .replaceAll('templates/ai-site', sitePath)
+      .replace(/context: \.\.\/\.\./, `context: ${workspaceRoot}`)
+      .replace('build: ../../packages/jobs/compose', `build: ${relativeTo('packages/jobs/compose')}`),
   );
+  edit(path.join(target, 'Dockerfile'), (text) =>
+    text.replace(/-t ai-site\b/, `-t ${slug}`).replaceAll('templates/ai-site', sitePath),
+  );
+  edit(path.join(target, '.env.example'), (text) => text.replace('noreply@example.com', `noreply@${domain}`));
   edit(path.join(target, 'site.config.ts'), (text) =>
     text
       .replace(/id: '[^']*'/, `id: '${slug.replaceAll('-', '').slice(0, 16)}'`)
@@ -130,7 +154,7 @@ Each site should look clearly different from the others. Write this down before 
 - **Avoid**: (anything that looks like your other sites)
 `,
   );
-  return { target, domain, name };
+  return { target, domain, name, devPort };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
@@ -147,11 +171,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
   console.log(`Created sites/${slug}. Next:
 
   1. pnpm install
-  2. Create resources (run under the right Cloudflare account):
-       cd sites/${slug}
-       pnpm wrangler d1 create ${slug}            # put the printed database_id into wrangler.jsonc
-       pnpm wrangler r2 bucket create ${slug}-outputs
-  3. Local secrets: copy .dev.vars.example to ~/.config/shipwords/${slug}.dev.vars, fill it in, then pnpm setup:worktree
-  4. pnpm db:generate && pnpm db:migrate:local && pnpm dev
-  5. Before launch, go through docs/site-launch.md (domain ${domain}, Stripe, Email, reCAPTCHA).`);
+  2. A local database: create ${slug.replaceAll('-', '_')}_dev (and a role for it) on your Postgres.
+  3. Local settings: copy sites/${slug}/.env.example to ~/.config/shipwords/${slug}.env, fill it in (DATABASE_URL, secrets;
+     MAIL_LOG=1 and UPSTREAM_MOCK=1 to start), then pnpm setup:worktree
+  4. cd sites/${slug} && pnpm db:generate && pnpm db:migrate && pnpm dev
+  5. Before launch, go through docs/site-launch.md (domain ${domain}, database, bucket, email, Stripe, reCAPTCHA).`);
+  // The site image builds from the workspace root; without shipwords' .dockerignore there, .env files would enter the build
+  // (the Dockerfile refuses to build then).
+  if (!fs.existsSync(path.join(ROOT, '.dockerignore'))) {
+    console.log(`
+  The workspace root has no .dockerignore. Copy ${path.relative(ROOT, path.join(TOOLS_ROOT, '.dockerignore')).replaceAll(path.sep, '/')} there before building the site's image.`);
+  }
 }
